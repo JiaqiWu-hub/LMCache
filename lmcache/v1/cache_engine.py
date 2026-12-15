@@ -1663,7 +1663,10 @@ class LMCacheEngine:
 
         tot_kv_size = 0
         chunks: List[ProcessedChunk] = []
-        future = self.event_manager.get_event_future(
+        # consume the event together with the prefetched objects. retrieve()
+        # releases those objects below, so lookup_unpin() must not see the
+        # same completed event and release them a second time.
+        future = self.event_manager.pop_event(
             EventType.LOADING, kwargs["req_id"]
         )
         # As mentioned in async_lookup_and_prefetch(), the future.result()
@@ -1701,6 +1704,8 @@ class LMCacheEngine:
         # NOTE: free the memory objects that are not hit.
         for key, mem_obj in memory_obj_map.items():
             if key not in used_keys:
+                if mem_obj.is_pinned:
+                    mem_obj.unpin()
                 mem_obj.ref_count_down()
 
         return chunks, tot_kv_size
