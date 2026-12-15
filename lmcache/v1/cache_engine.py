@@ -803,6 +803,10 @@ class LMCacheEngine:
 
         :raises: ValueError if the number of Falses in the mask is not a
             multiple of the chunk size.
+
+        Active synchronous retrieval does not release lookup pins. After
+        retrieval, the caller must release its pins with ``lookup_unpin(lookup_id)``
+        before issuing further blocking retrievals that may need cache space.
         """
         # Health check: block operation if LMCache is unhealthy
         if not self.is_healthy():
@@ -932,7 +936,9 @@ class LMCacheEngine:
                 if self._is_sync_pd_backend():
                     memory_obj.ref_count_down()
             else:
-                if memory_obj.is_pinned:
+                # Blocking gets acquire references, not ownership of lookup pins.
+                # The lookup owner releases those pins through lookup_unpin().
+                if (self.async_loading or self._is_passive()) and memory_obj.is_pinned:
                     memory_obj.unpin()
                 memory_obj.ref_count_down()
 
@@ -998,6 +1004,9 @@ class LMCacheEngine:
             the memory objects of layer i+1 from the storage backends. In the
             last iteration, it moves the memory objects of the last layer to
             the GPU.
+
+        Lookup pins are owned by ``lookup_unpin()``. This method only releases
+        transient staging-buffer pins after the last device synchronization.
         """
         # Health check: block operation if LMCache is unhealthy
         if not self.is_healthy():
@@ -1109,9 +1118,13 @@ class LMCacheEngine:
         # has been enqueued (mem_obj_consumer advanced past its sync point).
         # Without this, pin_count stays at 1 forever and the CPU staging pool
         # fills up, causing the next retrieve to deadlock inside allocate().
-        for mem_obj in to_count_down:
-            if mem_obj.is_pinned:
-                mem_obj.unpin()
+        # Local-CPU hits return hot-cache residents whose pins belong to
+        # lookup(pin=True) and are released by lookup_unpin(). Only other
+        # locations allocate transient staging buffers that retrieve must unpin.
+        if location != "LocalCPUBackend":
+            for mem_obj in to_count_down:
+                if mem_obj.is_pinned:
+                    mem_obj.unpin()
 
         retrieved_tokens = torch.sum(ret_mask)
         self.stats_monitor.on_retrieve_finished(monitor_req_id, retrieved_tokens)

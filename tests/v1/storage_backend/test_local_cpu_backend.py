@@ -175,6 +175,33 @@ class TestLocalCPUBackend:
 
         local_cpu_backend.memory_allocator.close()
 
+    def test_remove_force_releases_all_pins(self, local_cpu_backend):
+        """Forced removal releases pins that no later unpin(key) can reach."""
+        key = create_test_key("test_key")
+        memory_obj = create_test_memory_obj()
+        local_cpu_backend.submit_put_task(key, memory_obj)
+        memory_obj.pin()
+        memory_obj.pin()
+
+        assert memory_obj.metadata.pin_count == 2
+        assert local_cpu_backend.remove(key, force=True)
+
+        assert memory_obj.metadata.pin_count == 0
+        local_cpu_backend.memory_allocator.close()
+
+    def test_remove_without_force_preserves_pins(self, local_cpu_backend):
+        """Internal eviction preserves pins already filtered by can_evict."""
+        key = create_test_key("test_key")
+        memory_obj = create_test_memory_obj()
+        local_cpu_backend.submit_put_task(key, memory_obj)
+        memory_obj.pin()
+
+        assert local_cpu_backend.remove(key, force=False)
+
+        assert memory_obj.metadata.pin_count == 1
+        memory_obj.unpin()
+        local_cpu_backend.memory_allocator.close()
+
     def test_contains_key_exists(self, local_cpu_backend):
         """Test contains() when key exists."""
         key = create_test_key("test_key")
