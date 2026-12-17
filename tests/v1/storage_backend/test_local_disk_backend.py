@@ -170,6 +170,31 @@ class TestLocalDiskBackend:
         assert str(local_disk_backend) == "LocalDiskBackend"
         local_disk_backend.local_cpu_backend.memory_allocator.close()
 
+    def test_read_write_file_records_bandwidth_bytes(self, local_disk_backend):
+        """Successful disk I/O should update the corresponding byte counters."""
+        key = create_test_key(3)
+        path = local_disk_backend._key_to_path(key)
+        payload = b"x" * 4096
+        buffer = bytearray(len(payload))
+        stats_monitor = MagicMock()
+        local_disk_backend.stats_monitor = stats_monitor
+
+        local_disk_backend.write_file(payload, path)
+        local_disk_backend.read_file(key, buffer, path)
+
+        assert bytes(buffer) == payload
+        stats_monitor.update_interval_l2_store_bytes.assert_called_once_with(
+            len(payload)
+        )
+        stats_monitor.update_interval_l2_load_bytes.assert_called_once_with(
+            len(payload)
+        )
+
+        stats_monitor.update_interval_l2_load_bytes.reset_mock()
+        local_disk_backend.read_file(key, buffer, f"{path}.missing")
+        stats_monitor.update_interval_l2_load_bytes.assert_not_called()
+        local_disk_backend.local_cpu_backend.memory_allocator.close()
+
     def test_key_to_path(self, local_disk_backend):
         """Test key to path conversion."""
         key = create_test_key(1)

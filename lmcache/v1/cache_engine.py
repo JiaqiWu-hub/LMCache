@@ -556,6 +556,7 @@ class LMCacheEngine:
 
         with store_stats.profile_from_gpu():
             self.gpu_connector.batched_from_gpu(memory_objs, starts, ends, **kwargs)
+        self.stats_monitor.update_interval_l0_l1_store_bytes(tot_kv_size)
 
         with store_stats.profile_put():
             transfer_spec = kwargs.get("transfer_spec", None)
@@ -751,6 +752,9 @@ class LMCacheEngine:
             for layer_id in range(self.num_layers):
                 yield
                 next(mem_obj_generator)
+                self.stats_monitor.update_interval_l0_l1_store_bytes(
+                    sum(mem_obj.get_size() for mem_obj in memory_objs[layer_id])
+                )
                 self.storage_manager.batched_put(
                     keys[layer_id], memory_objs[layer_id], location=self.store_location
                 )
@@ -914,6 +918,7 @@ class LMCacheEngine:
                     self.gpu_connector.batched_to_gpu(
                         memory_objs_for_togpu, list(starts), list(ends), **kwargs
                     )
+                    self.stats_monitor.update_interval_l0_l1_load_bytes(tot_kv_size)
                 finally:
                     # Release GPU substitute references so the temporary
                     # buffers can be freed; original memory_objs in
@@ -1099,6 +1104,9 @@ class LMCacheEngine:
 
                 mem_objs_layer = task.result()
                 mem_obj_consumer.send(mem_objs_layer)
+                self.stats_monitor.update_interval_l0_l1_load_bytes(
+                    sum(memory_obj.get_size() for memory_obj in mem_objs_layer)
+                )
                 to_count_down.extend(mem_objs_layer)
 
             for mem_obj in to_count_down:

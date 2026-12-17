@@ -17,14 +17,18 @@ pytestmark = pytest.mark.no_shared_allocator
 
 
 class _PinnedMemoryObj:
-    def __init__(self, pin_count: int = 1) -> None:
+    def __init__(self, pin_count: int = 1, size: int = 512) -> None:
         self.pin_count = pin_count
         self.ref_count = 1
         self.unpin_calls = 0
+        self.size = size
 
     @property
     def is_pinned(self) -> bool:
         return self.pin_count > 0
+
+    def get_size(self) -> int:
+        return self.size
 
     def unpin(self) -> None:
         self.unpin_calls += 1
@@ -121,8 +125,11 @@ def test_retrieve_layer_preserves_local_cpu_lookup_pins() -> None:
 def test_retrieve_layer_unpins_disk_staging_objects() -> None:
     """Layerwise disk reads still release their transient staging pins."""
     layer_memory_objs = [[_PinnedMemoryObj()], [_PinnedMemoryObj()]]
-    _, key_to_obj = _run_layerwise_retrieve("LocalDiskBackend", layer_memory_objs)
+    engine, key_to_obj = _run_layerwise_retrieve("LocalDiskBackend", layer_memory_objs)
 
     for memory_obj in key_to_obj.values():
         assert memory_obj.unpin_calls == 1
         assert memory_obj.pin_count == 0
+
+    assert engine.stats_monitor.update_interval_l0_l1_load_bytes.call_count == 2
+    engine.stats_monitor.update_interval_l0_l1_load_bytes.assert_any_call(512)

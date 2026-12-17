@@ -2123,3 +2123,4 @@ def test_retrieve_cleanup_ref_count_and_unpin(async_loading: bool) -> None:
 
     mem_obj_not_pinned.ref_count_down.assert_called_once()
     mem_obj_not_pinned.unpin.assert_not_called()
+    engine.stats_monitor.update_interval_l0_l1_load_bytes.assert_called_once_with(1024)

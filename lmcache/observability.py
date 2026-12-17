@@ -56,6 +56,10 @@ class LMCacheStats:
     interval_remote_read_bytes: int
     interval_remote_write_requests: int
     interval_remote_write_bytes: int
+    interval_l0_l1_store_bytes: int
+    interval_l0_l1_load_bytes: int
+    interval_l2_store_bytes: int
+    interval_l2_load_bytes: int
 
     interval_remote_time_to_get: List[float]
     interval_remote_time_to_put: List[float]
@@ -277,6 +281,10 @@ class LMCStatsMonitor:
         self.interval_remote_read_bytes = 0
         self.interval_remote_write_requests = 0
         self.interval_remote_write_bytes = 0
+        self.interval_l0_l1_store_bytes = 0
+        self.interval_l0_l1_load_bytes = 0
+        self.interval_l2_store_bytes = 0
+        self.interval_l2_load_bytes = 0
 
         # remote backends get/put cost time metrics
         self.interval_remote_time_to_get: List[float] = []
@@ -538,6 +546,22 @@ class LMCStatsMonitor:
         self.interval_remote_write_bytes += write_bytes
 
     @thread_safe
+    def update_interval_l0_l1_store_bytes(self, bytes_transferred: int) -> None:
+        self.interval_l0_l1_store_bytes += bytes_transferred
+
+    @thread_safe
+    def update_interval_l0_l1_load_bytes(self, bytes_transferred: int) -> None:
+        self.interval_l0_l1_load_bytes += bytes_transferred
+
+    @thread_safe
+    def update_interval_l2_store_bytes(self, bytes_transferred: int) -> None:
+        self.interval_l2_store_bytes += bytes_transferred
+
+    @thread_safe
+    def update_interval_l2_load_bytes(self, bytes_transferred: int) -> None:
+        self.interval_l2_load_bytes += bytes_transferred
+
+    @thread_safe
     def update_interval_remote_time_to_get(self, get_time: float):
         self.interval_remote_time_to_get.append(get_time)
 
@@ -614,6 +638,10 @@ class LMCStatsMonitor:
         self.interval_remote_read_bytes = 0
         self.interval_remote_write_requests = 0
         self.interval_remote_write_bytes = 0
+        self.interval_l0_l1_store_bytes = 0
+        self.interval_l0_l1_load_bytes = 0
+        self.interval_l2_store_bytes = 0
+        self.interval_l2_load_bytes = 0
 
         self.interval_remote_time_to_get.clear()
         self.interval_remote_time_to_put.clear()
@@ -780,6 +808,10 @@ class LMCStatsMonitor:
             interval_remote_read_bytes=self.interval_remote_read_bytes,
             interval_remote_write_requests=self.interval_remote_write_requests,
             interval_remote_write_bytes=self.interval_remote_write_bytes,
+            interval_l0_l1_store_bytes=self.interval_l0_l1_store_bytes,
+            interval_l0_l1_load_bytes=self.interval_l0_l1_load_bytes,
+            interval_l2_store_bytes=self.interval_l2_store_bytes,
+            interval_l2_load_bytes=self.interval_l2_load_bytes,
             interval_remote_time_to_get=self.interval_remote_time_to_get.copy(),
             interval_remote_time_to_put=self.interval_remote_time_to_put.copy(),
             interval_remote_time_to_get_sync=self.interval_remote_time_to_get_sync.copy(),
@@ -1017,6 +1049,30 @@ class PrometheusLogger:
         self.counter_num_remote_write_bytes = self._create_counter(
             name="lmcache:num_remote_write_bytes",
             documentation="Total number of bytes write to remote backends in lmcache",
+            labelnames=labelnames,
+        )
+
+        self.counter_l0_l1_store_bytes = self._create_counter(
+            name="lmcache:l0_l1_store_bytes",
+            documentation="Total bytes transferred from GPU memory to CPU memory",
+            labelnames=labelnames,
+        )
+
+        self.counter_l0_l1_load_bytes = self._create_counter(
+            name="lmcache:l0_l1_load_bytes",
+            documentation="Total bytes transferred from CPU memory to GPU memory",
+            labelnames=labelnames,
+        )
+
+        self.counter_l2_store_bytes = self._create_counter(
+            name="lmcache:l2_store_bytes",
+            documentation="Total bytes written from CPU memory to local disk",
+            labelnames=labelnames,
+        )
+
+        self.counter_l2_load_bytes = self._create_counter(
+            name="lmcache:l2_load_bytes",
+            documentation="Total bytes read from local disk to CPU memory",
             labelnames=labelnames,
         )
 
@@ -1728,6 +1784,14 @@ class PrometheusLogger:
             self.counter_num_remote_write_bytes,
             stats.interval_remote_write_bytes,
         )
+        self._log_counter(
+            self.counter_l0_l1_store_bytes, stats.interval_l0_l1_store_bytes
+        )
+        self._log_counter(
+            self.counter_l0_l1_load_bytes, stats.interval_l0_l1_load_bytes
+        )
+        self._log_counter(self.counter_l2_store_bytes, stats.interval_l2_store_bytes)
+        self._log_counter(self.counter_l2_load_bytes, stats.interval_l2_load_bytes)
         self._log_counter(
             self.counter_local_cpu_evict_count,
             stats.interval_local_cpu_evict_count,

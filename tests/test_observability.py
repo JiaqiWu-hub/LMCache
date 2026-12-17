@@ -109,6 +109,25 @@ def test_remote_write_metrics(stats_monitor):
     assert stats.interval_remote_write_bytes == 1536
 
 
+def test_interval_bandwidth_metrics(stats_monitor):
+    stats_monitor.update_interval_l0_l1_store_bytes(1024)
+    stats_monitor.update_interval_l0_l1_load_bytes(2048)
+    stats_monitor.update_interval_l2_store_bytes(4096)
+    stats_monitor.update_interval_l2_load_bytes(8192)
+
+    stats = stats_monitor.get_stats_and_clear()
+    assert stats.interval_l0_l1_store_bytes == 1024
+    assert stats.interval_l0_l1_load_bytes == 2048
+    assert stats.interval_l2_store_bytes == 4096
+    assert stats.interval_l2_load_bytes == 8192
+
+    cleared_stats = stats_monitor.get_stats_and_clear()
+    assert cleared_stats.interval_l0_l1_store_bytes == 0
+    assert cleared_stats.interval_l0_l1_load_bytes == 0
+    assert cleared_stats.interval_l2_store_bytes == 0
+    assert cleared_stats.interval_l2_load_bytes == 0
+
+
 def test_remote_time_metrics(stats_monitor):
     stats_monitor.update_interval_remote_time_to_get(get_time=10.5)
     stats_monitor.update_interval_remote_time_to_put(put_time=15.2)
@@ -464,3 +483,24 @@ def test_prometheus_logger_reset_reinitializes_all_label_views(
         )
         == 0
     )
+
+
+def test_prometheus_logger_bandwidth_counters(
+    _cleanup_prometheus_logger,
+):
+    """Bandwidth byte counters should follow the MP naming convention."""
+    meta = _make_metadata()
+    prom = PrometheusLogger(meta)
+    monitor = LMCStatsMonitor()
+    monitor.update_interval_l0_l1_store_bytes(1024)
+    monitor.update_interval_l0_l1_load_bytes(2048)
+    monitor.update_interval_l2_store_bytes(4096)
+    monitor.update_interval_l2_load_bytes(8192)
+
+    prom.log_prometheus(monitor.get_stats_and_clear())
+
+    labels = _sample_labels(prom)
+    assert REGISTRY.get_sample_value("lmcache:l0_l1_store_bytes_total", labels) == 1024
+    assert REGISTRY.get_sample_value("lmcache:l0_l1_load_bytes_total", labels) == 2048
+    assert REGISTRY.get_sample_value("lmcache:l2_store_bytes_total", labels) == 4096
+    assert REGISTRY.get_sample_value("lmcache:l2_load_bytes_total", labels) == 8192

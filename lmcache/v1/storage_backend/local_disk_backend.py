@@ -729,6 +729,7 @@ class LocalDiskBackend(StorageBackendInterface):
             fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_DIRECT, 0o644)
             os.write(fd, buffer)
             os.close(fd)
+        self.stats_monitor.update_interval_l2_store_bytes(size)
         disk_write_time = time.time() - start_time
         if disk_write_time > 0:
             logger.debug(
@@ -764,6 +765,7 @@ class LocalDiskBackend(StorageBackendInterface):
                 self.dict.pop(key)
             return
 
+        self.stats_monitor.update_interval_l2_load_bytes(size)
         disk_read_time = time.time() - start_time
         if disk_read_time > 0:
             logger.debug(
