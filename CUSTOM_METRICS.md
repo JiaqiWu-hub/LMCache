@@ -106,19 +106,6 @@ VERIFY_ONLY=1 ./start_lmcache_latency.sh
 VERIFY_ONLY=1 ./start_lmcache_vllm_latency.sh
 ```
 
-## Grafana dashboard
-
-The validated Grafana export is:
-
-```text
-dashboards/grafana/lmcache-ttft-analysis.json
-```
-
-Import it with Grafana's dashboard import UI. The JSON preserves the
-environment-specific Prometheus datasource UID and `service_name` choices from
-the test cluster, so select or remap the target Prometheus datasource during
-import if the new environment uses different UIDs.
-
 ## Validation
 
 Run source-level smoke checks before deploying:
