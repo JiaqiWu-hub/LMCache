@@ -1051,57 +1051,94 @@ class LMCacheEngine:
             assert isinstance(request_configs, dict)
 
         location = None
-        for start, end, key in self.token_database.process_tokens(
-            tokens=tokens,
-            mask=mask,
-            request_configs=request_configs,
-        ):
-            assert isinstance(key, CacheEngineKey)
+        memory_obj_map: dict[CacheEngineKey, MemoryObj] = {}
+        if self.async_loading:
+            # async loading: the disk read was already performed by
+            # async_lookup_and_prefetch() during lookup using per-layer keys.
+            # Consume the prefetched memory objects here instead of re-reading
+            # via layerwise_batched_get() (which would read every layer twice).
+            memory_obj_map = self._pop_layerwise_prefetch_memory_objs(req_id)
 
-            keys_multi_layer = key.split_layers(self.num_layers)
-
-            # NOTE: Only check the first layer
-            if current_location := self.storage_manager.contains(
-                keys_multi_layer[0], self.retrieve_locations
+            for start, end, key in self.token_database.process_tokens(
+                tokens=tokens,
+                mask=mask,
+                request_configs=request_configs,
             ):
-                if location is None:
-                    location = current_location
+                assert isinstance(key, CacheEngineKey)
+
+                keys_multi_layer = key.split_layers(self.num_layers)
+
+                # Prefix match: every layer of this chunk must have been
+                # prefetched. A partially prefetched chunk is treated as a miss
+                # (mirrors the chunk-level round-down in async_lookup_and_prefetch).
+                mem_objs_chunk = [memory_obj_map.get(k) for k in keys_multi_layer]
+                if any(mem_obj is None for mem_obj in mem_objs_chunk):
+                    break
+
+                starts.append(start)
+                ends.append(end)
+                keys.append(keys_multi_layer)
+                ret_mask[start:end] = True
+
+            # Release prefetched objects outside the prefix hit range.
+            used_keys = {k for chunk_keys in keys for k in chunk_keys}
+            for k, mem_obj in memory_obj_map.items():
+                if k not in used_keys:
+                    if mem_obj.is_pinned:
+                        mem_obj.unpin()
+                    mem_obj.ref_count_down()
+        else:
+            for start, end, key in self.token_database.process_tokens(
+                tokens=tokens,
+                mask=mask,
+                request_configs=request_configs,
+            ):
+                assert isinstance(key, CacheEngineKey)
+
+                keys_multi_layer = key.split_layers(self.num_layers)
+
+                # NOTE: Only check the first layer
+                if current_location := self.storage_manager.contains(
+                    keys_multi_layer[0], self.retrieve_locations
+                ):
+                    if location is None:
+                        location = current_location
+                    else:
+                        # TODO(Jiayi): Support multi-location retrieval in the future
+                        assert location == current_location, (
+                            "All retrieved keys should be from the same location "
+                            "when use layerwise retrieval."
+                            "Please support multi-location retrieval in the future."
+                        )
                 else:
-                    # TODO(Jiayi): Support multi-location retrieval in the future
-                    assert location == current_location, (
-                        "All retrieved keys should be from the same location "
-                        "when use layerwise retrieval."
-                        "Please support multi-location retrieval in the future."
-                    )
-            else:
-                break
+                    break
 
-            starts.append(start)
-            ends.append(end)
-            keys.append(keys_multi_layer)
+                starts.append(start)
+                ends.append(end)
+                keys.append(keys_multi_layer)
 
-            ret_mask[start:end] = True
+                ret_mask[start:end] = True
+
+        to_count_down = []
+        mem_obj_consumer = None
 
         if keys:
             # Transpose the keys into layer major format
             keys_layer_major = [list(row) for row in zip(*keys, strict=False)]
 
-            get_generator = self.storage_manager.layerwise_batched_get(
-                keys_layer_major,
-                location=location,
-            )
+            get_generator = None
+            if not self.async_loading:
+                get_generator = self.storage_manager.layerwise_batched_get(
+                    keys_layer_major,
+                    location=location,
+                )
 
             assert_layerwise_gpu_connector(self.gpu_connector)
 
             mem_obj_consumer = self.gpu_connector.batched_to_gpu(starts, ends, **kwargs)
             next(mem_obj_consumer)
 
-            to_count_down = []
             for layer_id in range(self.num_layers):
-                task = next(get_generator)
-
-                assert task is not None
-
                 if layer_id == 0:
                     # NOTE(Yuwei): For sglang integration we need to provide retrieved
                     # tokens number in the first layer loading since there is no lookup
@@ -1109,7 +1146,15 @@ class LMCacheEngine:
                 else:
                     yield None
 
-                mem_objs_layer = task.result()
+                if self.async_loading:
+                    mem_objs_layer = [
+                        memory_obj_map[k] for k in keys_layer_major[layer_id]
+                    ]
+                else:
+                    assert get_generator is not None
+                    task = next(get_generator)
+                    assert task is not None
+                    mem_objs_layer = task.result()
                 if layer_id == 0:
                     h2d_submitted_at = time.perf_counter()
                 mem_obj_consumer.send(mem_objs_layer)
@@ -1137,7 +1182,8 @@ class LMCacheEngine:
         yield None
 
         # synchronize the last layer
-        next(mem_obj_consumer)
+        if mem_obj_consumer is not None:
+            next(mem_obj_consumer)
 
         # Unpin any disk-loaded staging objects now that the device-side sync
         # has been enqueued (mem_obj_consumer advanced past its sync point).
@@ -1146,7 +1192,7 @@ class LMCacheEngine:
         # Local-CPU hits return hot-cache residents whose pins belong to
         # lookup(pin=True) and are released by lookup_unpin(). Only other
         # locations allocate transient staging buffers that retrieve must unpin.
-        if location != "LocalCPUBackend":
+        if self.async_loading or location != "LocalCPUBackend":
             for mem_obj in to_count_down:
                 if mem_obj.is_pinned:
                     mem_obj.unpin()
@@ -1163,6 +1209,36 @@ class LMCacheEngine:
             )
 
         yield ret_mask
+
+    def _pop_layerwise_prefetch_memory_objs(
+        self,
+        req_id: str,
+    ) -> dict[CacheEngineKey, MemoryObj]:
+        """Pop and flatten the per-layer memory objects prefetched by
+        async_lookup_and_prefetch() for the given request.
+
+        async_lookup_and_prefetch() registers per-layer (LayerCacheEngineKey,
+        MemoryObj) pairs under EventType.LOADING. retrieve_layer() consumes them
+        here so each layer can be fed to the GPU connector without re-reading
+        from disk.
+
+        Returns an empty dict when no prefetch event exists for the request
+        (e.g., the lookup found no hits).
+        """
+        try:
+            future = self.event_manager.pop_event(EventType.LOADING, req_id)
+            keyed_memory_objs = future.result()
+        except Exception as e:
+            logger.error(
+                "Error popping prefetch event for request %s: %s", req_id, e
+            )
+            return {}
+
+        memory_obj_map: dict[CacheEngineKey, MemoryObj] = {}
+        for backend_results in keyed_memory_objs:
+            for key, memory_obj in backend_results:
+                memory_obj_map[key] = memory_obj
+        return memory_obj_map
 
     @_lmcache_nvtx_annotate
     def lookup(

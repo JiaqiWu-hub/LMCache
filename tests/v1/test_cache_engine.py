@@ -1057,6 +1057,196 @@ def test_async_lookup_and_prefetch_layerwise(autorelease_v1):
     not torch.cuda.is_available(),
     reason="TODO: Add non-CUDA implementation to VLLMPagedMemGPUConnectorV2",
 )
+def test_retrieve_layer_async_consumes_prefetch(autorelease_v1):
+    """async_loading + layerwise: retrieve_layer consumes the per-layer memory
+    objects prefetched under EventType.LOADING instead of re-reading storage."""
+    chunk_size = 256
+    num_layers = 4
+    num_chunks = 2
+    num_tokens = chunk_size * num_chunks
+    kv_shape = (num_layers, 2, chunk_size, 8, 128)
+    lookup_id = "layerwise-retrieve-async-1"
+
+    cfg = LMCacheEngineConfig.from_legacy(
+        chunk_size=chunk_size,
+        backend="cpu",
+        enable_async_loading=True,
+    )
+    cfg.use_layerwise = True
+
+    connector = create_gpu_connector(1024, num_layers)
+    engine = autorelease_v1(
+        LMCacheEngineBuilder.get_or_create(
+            "test",
+            cfg,
+            dumb_metadata(kv_shape),
+            connector,
+            mock_up_broadcast_fn,
+            mock_up_broadcast_object_fn,
+        ),
+        async_lookup_server=DummyLMCacheAsyncLookupServer(),
+    )
+
+    tokens = generate_tokens(num_tokens, "cuda")
+    chunk_keys = [
+        key for _, _, key in engine.token_database.process_tokens(tokens=tokens)
+    ]
+    assert len(chunk_keys) == num_chunks
+
+    # Stage the prefetch result under EventType.LOADING, keyed per layer.
+    memory_obj_map = {}
+    for chunk_key in chunk_keys:
+        for layer_key in chunk_key.split_layers(num_layers):
+            mem_obj = MagicMock()
+            mem_obj.get_size.return_value = 1024
+            mem_obj.is_pinned = True
+            memory_obj_map[layer_key] = mem_obj
+
+    future = engine.storage_manager.loop.create_future()
+    future.set_result([[kv for kv in memory_obj_map.items()]])
+    engine.event_manager.add_event(EventType.LOADING, lookup_id, future)
+    engine.event_manager.update_event_status(
+        EventType.LOADING, lookup_id, EventStatus.DONE
+    )
+
+    received_layers = []
+
+    def _capture_batched_to_gpu(starts, ends, **kwargs):
+        for _ in range(num_layers):
+            mem_objs_layer = yield
+            received_layers.append(list(mem_objs_layer))
+        yield
+        yield
+
+    with patch.object(
+        engine.storage_manager,
+        "layerwise_batched_get",
+        side_effect=AssertionError(
+            "async path must not re-read via layerwise_batched_get"
+        ),
+    ), patch.object(
+        engine.gpu_connector, "batched_to_gpu", _capture_batched_to_gpu
+    ), patch("lmcache.v1.cache_engine.assert_layerwise_gpu_connector"):
+        retriever = engine.retrieve_layer(
+            tokens,
+            req_id=lookup_id,
+            slot_mapping=torch.arange(num_tokens),
+            sync=False,
+        )
+
+        first = next(retriever)
+        assert first.item() == num_tokens
+
+        for _ in range(num_layers):
+            next(retriever)
+
+        ret_mask = next(retriever)
+
+    assert int(ret_mask.sum()) == num_tokens
+    assert len(received_layers) == num_layers
+    for mem_objs in received_layers:
+        assert len(mem_objs) == num_chunks
+
+    for mem_obj in memory_obj_map.values():
+        mem_obj.ref_count_down.assert_called_once()
+        mem_obj.unpin.assert_called_once()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="TODO: Add non-CUDA implementation to VLLMPagedMemGPUConnectorV2",
+)
+def test_retrieve_layer_async_consumes_prefetch_with_tags(autorelease_v1):
+    """带 lmcache.tag.* 的请求：request_configs 必须传入 retrieve_layer，否则
+    预取 key（tags 参与 hash/equality）无法匹配，对象被误释放、keys 为空。"""
+    chunk_size = 256
+    num_layers = 4
+    num_chunks = 2
+    num_tokens = chunk_size * num_chunks
+    kv_shape = (num_layers, 2, chunk_size, 8, 128)
+    lookup_id = "layerwise-retrieve-async-tag-1"
+    request_configs = {"lmcache.tag.test": "tag1"}
+
+    cfg = LMCacheEngineConfig.from_legacy(
+        chunk_size=chunk_size,
+        backend="cpu",
+        enable_async_loading=True,
+    )
+    cfg.use_layerwise = True
+
+    connector = create_gpu_connector(1024, num_layers)
+    engine = autorelease_v1(
+        LMCacheEngineBuilder.get_or_create(
+            "test",
+            cfg,
+            dumb_metadata(kv_shape),
+            connector,
+            mock_up_broadcast_fn,
+            mock_up_broadcast_object_fn,
+        ),
+        async_lookup_server=DummyLMCacheAsyncLookupServer(),
+    )
+
+    tokens = generate_tokens(num_tokens, "cuda")
+    chunk_keys = [
+        key
+        for _, _, key in engine.token_database.process_tokens(
+            tokens=tokens, request_configs=request_configs
+        )
+    ]
+    assert len(chunk_keys) == num_chunks
+
+    memory_obj_map = {}
+    for chunk_key in chunk_keys:
+        for layer_key in chunk_key.split_layers(num_layers):
+            mem_obj = MagicMock()
+            mem_obj.get_size.return_value = 1024
+            mem_obj.is_pinned = True
+            memory_obj_map[layer_key] = mem_obj
+
+    future = engine.storage_manager.loop.create_future()
+    future.set_result([[kv for kv in memory_obj_map.items()]])
+    engine.event_manager.add_event(EventType.LOADING, lookup_id, future)
+    engine.event_manager.update_event_status(
+        EventType.LOADING, lookup_id, EventStatus.DONE
+    )
+
+    received_layers = []
+
+    def _capture_batched_to_gpu(starts, ends, **kwargs):
+        for _ in range(num_layers):
+            mem_objs_layer = yield
+            received_layers.append(list(mem_objs_layer))
+        yield
+        yield
+
+    with patch.object(
+        engine.storage_manager,
+        "layerwise_batched_get",
+        side_effect=AssertionError("async path must not re-read"),
+    ), patch.object(
+        engine.gpu_connector, "batched_to_gpu", _capture_batched_to_gpu
+    ), patch("lmcache.v1.cache_engine.assert_layerwise_gpu_connector"):
+        retriever = engine.retrieve_layer(
+            tokens,
+            req_id=lookup_id,
+            request_configs=request_configs,
+            slot_mapping=torch.arange(num_tokens),
+            sync=False,
+        )
+        assert next(retriever).item() == num_tokens
+        for _ in range(num_layers):
+            next(retriever)
+        ret_mask = next(retriever)
+
+    assert int(ret_mask.sum()) == num_tokens
+    assert len(received_layers) == num_layers
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="TODO: Add non-CUDA implementation to VLLMPagedMemGPUConnectorV2",
+)
 def test_async_lookup_and_prefetch_layerwise_partial_layer_missing(autorelease_v1):
     # When a single per-layer key is missing for one chunk, that chunk must be
     # rounded down to a miss (the `// keys_per_chunk` round-down path).

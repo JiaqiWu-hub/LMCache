@@ -75,6 +75,7 @@ def _run_layerwise_retrieve(
     consumer = _LayerConsumer()
 
     engine = MagicMock(spec=LMCacheEngine)
+    engine.async_loading = False
     engine.is_healthy.return_value = True
     engine.storage_manager = MagicMock()
     engine.storage_manager.contains.return_value = location
