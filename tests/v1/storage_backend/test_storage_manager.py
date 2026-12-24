@@ -20,7 +20,9 @@ Key scenarios tested:
 """
 
 # Standard
+from unittest.mock import AsyncMock, MagicMock, patch
 import asyncio
+import time
 
 # Third Party
 import pytest
@@ -116,6 +118,42 @@ def storage_manager(storage_manager_config, storage_manager_metadata, event_mana
 
 class TestStorageManagerPrefetchCallback:
     """Test cases for StorageManager prefetch_all_done_callback."""
+
+    def test_zero_hit_async_lookup_records_lookup_latency(self, storage_manager):
+        """Async lookup should record backend lookup and end-to-end latency."""
+        cpu_backend = MagicMock()
+        cpu_backend.batched_async_contains = AsyncMock(return_value=0)
+        disk_backend = MagicMock()
+        disk_backend.batched_async_contains = AsyncMock(return_value=0)
+        stats_monitor = MagicMock()
+        storage_manager.stats_monitor = stats_monitor
+
+        backends = [
+            ("LocalCPUBackend", cpu_backend),
+            ("LocalDiskBackend", disk_backend),
+        ]
+        started_at = time.perf_counter() - 0.01
+        with patch.object(
+            storage_manager,
+            "get_active_storage_backends",
+            return_value=backends,
+        ):
+            asyncio.run(
+                storage_manager.async_lookup_and_prefetch(
+                    lookup_id="lookup-latency",
+                    keys=["key"],
+                    cum_chunk_lengths=[0, 256],
+                    started_at=started_at,
+                )
+            )
+
+        cpu_backend.batched_async_contains.assert_awaited_once()
+        disk_backend.batched_async_contains.assert_awaited_once()
+        stats_monitor.observe_l1_lookup_duration.assert_called_once()
+        stats_monitor.observe_l2_lookup_duration.assert_called_once()
+        stats_monitor.observe_lookup_prefetch_duration.assert_called_once()
+        assert stats_monitor.observe_lookup_prefetch_duration.call_args.args[0] >= 0.01
+        assert storage_manager.async_lookup_server.responses == [("lookup-latency", 0)]
 
     def test_all_chunks_retrieved_successfully(self, storage_manager):
         """Test Case 1: All chunks retrieved successfully from all tiers."""
@@ -376,3 +414,28 @@ class TestStorageManagerPrefetchCallback:
             assert not obj.ref_count_down_called
         for obj in tier0_objs[4:]:
             assert obj.ref_count_down_called
+
+    def test_layerwise_batched_get_records_read_duration(self, storage_manager):
+        """Each layer read should emit one layer-wise L2 read duration."""
+        backend = MagicMock()
+
+        async def load_layer(lookup_id, keys):
+            await asyncio.sleep(0.01)
+            return [f"obj-{key}" for key in keys]
+
+        backend.batched_get_non_blocking = AsyncMock(side_effect=load_layer)
+        storage_manager.storage_backends["LocalDiskBackend"] = backend
+        stats_monitor = MagicMock()
+        storage_manager.stats_monitor = stats_monitor
+
+        task = next(
+            storage_manager.layerwise_batched_get(
+                [["k0", "k1"]],
+                location="LocalDiskBackend",
+            )
+        )
+        assert task.result(timeout=2) == ["obj-k0", "obj-k1"]
+
+        stats_monitor.observe_layerwise_l2_read_duration.assert_called_once()
+        duration = stats_monitor.observe_layerwise_l2_read_duration.call_args.args[0]
+        assert duration >= 0.005

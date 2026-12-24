@@ -543,6 +543,7 @@ class LocalDiskBackend(StorageBackendInterface):
     ) -> list[MemoryObj]:
         mem_objs: list[MemoryObj] = []
         paths: list[str] = []
+        allocate_started_at = time.perf_counter()
 
         logger.debug(
             "lookup_id: %s; Prefetching %s keys from disk.", lookup_id, len(keys)
@@ -576,6 +577,9 @@ class LocalDiskBackend(StorageBackendInterface):
                     "a previous retrieve). Returning partial results.",
                     key,
                 )
+                self.stats_monitor.observe_l1_allocate_duration(
+                    time.perf_counter() - allocate_started_at
+                )
                 return mem_objs
 
             self.dict[key].pin()
@@ -590,13 +594,26 @@ class LocalDiskBackend(StorageBackendInterface):
             mem_objs.append(memory_obj)
             paths.append(path)
 
-        return await self.disk_worker.submit_task(
+        self.stats_monitor.observe_l1_allocate_duration(
+            time.perf_counter() - allocate_started_at
+        )
+
+        submitted_at = time.perf_counter()
+        load_started_at = submitted_at
+        result = await self.disk_worker.submit_task(
             "prefetch",
             self.batched_async_load_bytes_from_disk,
             paths=paths,
             keys=keys,
             memory_objs=mem_objs,
+            submitted_at=submitted_at,
+            record_prefetch_timing=lookup_id != "fake_lookup_id",
         )
+        self.stats_monitor.observe_l2_load_duration(
+            "fs_native",
+            time.perf_counter() - load_started_at,
+        )
+        return result
 
     async def batched_async_contains(
         self,
@@ -673,12 +690,20 @@ class LocalDiskBackend(StorageBackendInterface):
         keys: list[CacheEngineKey],
         memory_objs: list[MemoryObj],
         write_back: bool = False,
+        submitted_at: Optional[float] = None,
+        record_prefetch_timing: bool = False,
     ) -> list[MemoryObj]:
         """
         Async load bytearray from disk.
         """
 
         logger.debug("Executing `async_load_bytes` from disk.")
+        started_at = time.perf_counter()
+        queue_wait_duration = (
+            max(0.0, started_at - submitted_at)
+            if submitted_at is not None
+            else 0.0
+        )
         # TODO (Jiayi): handle the case where loading fails.
         for path, key, mem_obj in zip(paths, keys, memory_objs, strict=False):
             buffer = mem_obj.byte_array
@@ -691,6 +716,20 @@ class LocalDiskBackend(StorageBackendInterface):
 
             with self.disk_lock:
                 self.dict[key].unpin()
+
+        read_duration = time.perf_counter() - started_at
+        self.stats_monitor.observe_l2_io_latency(
+            "fs_native",
+            "read",
+            "success",
+            queue_wait_duration,
+            read_duration,
+        )
+        if record_prefetch_timing:
+            self.stats_monitor.observe_prefetch_request_l2_read_timing(
+                queue_wait_duration,
+                read_duration,
+            )
 
         return memory_objs
 
@@ -720,17 +759,28 @@ class LocalDiskBackend(StorageBackendInterface):
         return memory_obj
 
     def write_file(self, buffer, path):
-        start_time = time.time()
+        started_at = time.perf_counter()
         size = len(buffer)
-        if size % self.os_disk_bs != 0 or not self.use_odirect:
-            with open(path, "wb") as f:
-                f.write(buffer)
-        else:
-            fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_DIRECT, 0o644)
-            os.write(fd, buffer)
-            os.close(fd)
+        success = False
+        try:
+            if size % self.os_disk_bs != 0 or not self.use_odirect:
+                with open(path, "wb") as f:
+                    f.write(buffer)
+            else:
+                fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_DIRECT, 0o644)
+                os.write(fd, buffer)
+                os.close(fd)
+            success = True
+        finally:
+            disk_write_time = time.perf_counter() - started_at
+            self.stats_monitor.observe_l2_single_io(
+                "fs_native",
+                "write",
+                "success" if success else "failed",
+                size,
+                disk_write_time,
+            )
         self.stats_monitor.update_interval_l2_store_bytes(size)
-        disk_write_time = time.time() - start_time
         if disk_write_time > 0:
             logger.debug(
                 "Disk write size: %s bytes, Bandwidth: %.2f MB/s",
@@ -742,8 +792,9 @@ class LocalDiskBackend(StorageBackendInterface):
 
     @_lmcache_nvtx_annotate
     def read_file(self, key, buffer, path):
-        start_time = time.time()
+        started_at = time.perf_counter()
         size = len(buffer)
+        success = False
         fblock_aligned = size % self.os_disk_bs == 0
         if not fblock_aligned and self.use_odirect:
             logger.warning(
@@ -764,9 +815,19 @@ class LocalDiskBackend(StorageBackendInterface):
             if self.dict.get(key, None):
                 self.dict.pop(key)
             return
+        else:
+            success = True
+        finally:
+            disk_read_time = time.perf_counter() - started_at
+            self.stats_monitor.observe_l2_single_io(
+                "fs_native",
+                "read",
+                "success" if success else "failed",
+                size,
+                disk_read_time,
+            )
 
         self.stats_monitor.update_interval_l2_load_bytes(size)
-        disk_read_time = time.time() - start_time
         if disk_read_time > 0:
             logger.debug(
                 "Disk read size: %s bytes, Bandwidth: %.2f MB/s",

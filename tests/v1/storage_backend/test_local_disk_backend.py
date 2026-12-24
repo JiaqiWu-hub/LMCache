@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 import asyncio
 import os
 import shutil
 import tempfile
 import threading
+import time
 
 # Third Party
 import pytest
@@ -189,10 +190,116 @@ class TestLocalDiskBackend:
         stats_monitor.update_interval_l2_load_bytes.assert_called_once_with(
             len(payload)
         )
+        single_io_calls = stats_monitor.observe_l2_single_io.call_args_list
+        assert [args.args[:4] for args in single_io_calls] == [
+            ("fs_native", "write", "success", len(payload)),
+            ("fs_native", "read", "success", len(payload)),
+        ]
+        assert all(args.args[4] >= 0 for args in single_io_calls)
 
         stats_monitor.update_interval_l2_load_bytes.reset_mock()
+        stats_monitor.observe_l2_single_io.reset_mock()
         local_disk_backend.read_file(key, buffer, f"{path}.missing")
         stats_monitor.update_interval_l2_load_bytes.assert_not_called()
+        stats_monitor.observe_l2_single_io.assert_called_once()
+        missing_read_args = stats_monitor.observe_l2_single_io.call_args.args
+        assert missing_read_args[:4] == (
+            "fs_native",
+            "read",
+            "failed",
+            len(payload),
+        )
+        assert missing_read_args[4] >= 0
+        local_disk_backend.local_cpu_backend.memory_allocator.close()
+
+    def test_batched_get_non_blocking_records_inprocess_metrics(
+        self, local_disk_backend
+    ):
+        """Async disk prefetch should record allocation and L2 load timing."""
+        key = create_test_key(301)
+        shape = torch.Size([28, 2, 256, 8, 128])
+        metadata = DiskCacheMetadata(
+            path=local_disk_backend._key_to_path(key),
+            size=1,
+            shape=shape,
+            dtype=torch.bfloat16,
+            cached_positions=None,
+            fmt=MemoryFormat.KV_2LTD,
+            pin_count=0,
+        )
+        with local_disk_backend.disk_lock:
+            local_disk_backend.dict[key] = metadata
+
+        memory_obj = MagicMock(spec=MemoryObj)
+        stats_monitor = MagicMock()
+        local_disk_backend.stats_monitor = stats_monitor
+
+        with patch.object(
+            local_disk_backend.local_cpu_backend,
+            "allocate",
+            return_value=memory_obj,
+        ), patch.object(
+            local_disk_backend.disk_worker,
+            "submit_task",
+            new=AsyncMock(return_value=[memory_obj]),
+        ) as mock_submit_task:
+            result = asyncio.run(
+                local_disk_backend.batched_get_non_blocking("lookup-1", [key])
+            )
+
+        assert result == [memory_obj]
+        stats_monitor.observe_l1_allocate_duration.assert_called_once()
+        stats_monitor.observe_l2_load_duration.assert_called_once()
+        l2_load_args = stats_monitor.observe_l2_load_duration.call_args.args
+        assert l2_load_args[0] == "fs_native"
+        assert l2_load_args[1] >= 0
+        submit_kwargs = mock_submit_task.call_args.kwargs
+        assert submit_kwargs["record_prefetch_timing"] is True
+        assert "submitted_at" in submit_kwargs
+
+        local_disk_backend.local_cpu_backend.memory_allocator.close()
+
+    def test_batched_async_load_records_prefetch_read_timing(
+        self, local_disk_backend
+    ):
+        """Disk worker completion should record queue wait and read duration."""
+        key = create_test_key(302)
+        metadata = DiskCacheMetadata(
+            path=local_disk_backend._key_to_path(key),
+            size=16,
+            shape=torch.Size([28, 2, 256, 8, 128]),
+            dtype=torch.bfloat16,
+            cached_positions=None,
+            fmt=MemoryFormat.KV_2LTD,
+            pin_count=1,
+        )
+        with local_disk_backend.disk_lock:
+            local_disk_backend.dict[key] = metadata
+
+        memory_obj = MagicMock(spec=MemoryObj)
+        memory_obj.byte_array = bytearray(16)
+        memory_obj.metadata = MagicMock(cached_positions=None)
+        stats_monitor = MagicMock()
+        local_disk_backend.stats_monitor = stats_monitor
+        submitted_at = time.perf_counter() - 0.01
+
+        with patch.object(local_disk_backend, "read_file"):
+            result = local_disk_backend.batched_async_load_bytes_from_disk(
+                paths=[metadata.path],
+                keys=[key],
+                memory_objs=[memory_obj],
+                submitted_at=submitted_at,
+                record_prefetch_timing=True,
+            )
+
+        assert result == [memory_obj]
+        stats_monitor.observe_l2_io_latency.assert_called_once()
+        io_args = stats_monitor.observe_l2_io_latency.call_args.args
+        assert io_args[:3] == ("fs_native", "read", "success")
+        assert io_args[3] >= 0.01
+        assert io_args[4] >= 0
+        stats_monitor.observe_prefetch_request_l2_read_timing.assert_called_once()
+
         local_disk_backend.local_cpu_backend.memory_allocator.close()
 
     def test_key_to_path(self, local_disk_backend):

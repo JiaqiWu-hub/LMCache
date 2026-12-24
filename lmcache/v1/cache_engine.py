@@ -883,6 +883,9 @@ class LMCacheEngine:
         # For example, disk->gpu is faster than disk->cpu->gpu.
         # RDMA is another example.
         if len(reordered_chunks) > 0:
+            # Match MP h2d_request_queue_duration: exclude token processing,
+            # prefetch/disk waits, and broadcast from the H2D queue segment.
+            h2d_submitted_at = time.perf_counter()
             with retrieve_stats.profile_to_gpu():
                 _, memory_objs, starts, ends = zip(*reordered_chunks, strict=False)
                 # When save_only_first_rank is enabled, the leader rank's
@@ -914,6 +917,10 @@ class LMCacheEngine:
                         memory_objs_for_togpu = list(memory_objs)
                 else:
                     memory_objs_for_togpu = list(memory_objs)
+                retrieve_stats.queue_time = max(
+                    0.0,
+                    time.perf_counter() - h2d_submitted_at,
+                )
                 try:
                     self.gpu_connector.batched_to_gpu(
                         memory_objs_for_togpu, list(starts), list(ends), **kwargs
@@ -1103,7 +1110,17 @@ class LMCacheEngine:
                     yield None
 
                 mem_objs_layer = task.result()
+                if layer_id == 0:
+                    h2d_submitted_at = time.perf_counter()
                 mem_obj_consumer.send(mem_objs_layer)
+                if layer_id == 0:
+                    # In-process layer-wise mode has no independent retrieve
+                    # stream queue. Keep only the first H2D submission wait so
+                    # lookup and L2 reads are not reported as H2D queue time.
+                    monitor_req_id.queue_time = max(
+                        0.0,
+                        time.perf_counter() - h2d_submitted_at,
+                    )
                 self.stats_monitor.update_interval_l0_l1_load_bytes(
                     sum(memory_obj.get_size() for memory_obj in mem_objs_layer)
                 )
@@ -1189,6 +1206,7 @@ class LMCacheEngine:
             return 0
 
         assert self.storage_manager is not None
+        lookup_started_at = time.perf_counter()
 
         if tokens is not None:
             lookup_stats = self.stats_monitor.on_lookup_request(len(tokens))
@@ -1264,6 +1282,9 @@ class LMCacheEngine:
             return res
         finally:
             self.stats_monitor.on_lookup_finished(lookup_stats, res)
+            self.stats_monitor.observe_lookup_prefetch_duration(
+                time.perf_counter() - lookup_started_at
+            )
             # vllm lookup sets pin to True
             if pin:
                 # touch_cache is tightly coupled with batched_contains
@@ -1359,6 +1380,7 @@ class LMCacheEngine:
         (3) async lookup + async retrieval (e.g., p2p)
         """
         assert self.storage_manager is not None
+        lookup_started_at = time.perf_counter()
 
         keys: list[CacheEngineKey] = []
         cum_chunk_lengths = [0]
@@ -1394,6 +1416,7 @@ class LMCacheEngine:
                 search_range,
                 pin,
                 keys_per_chunk=keys_per_chunk,
+                started_at=lookup_started_at,
             ),
             self.storage_manager.loop,
         )

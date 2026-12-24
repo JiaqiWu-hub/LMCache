@@ -128,6 +128,68 @@ def test_interval_bandwidth_metrics(stats_monitor):
     assert cleared_stats.interval_l2_load_bytes == 0
 
 
+def test_inprocess_pipeline_latency_samples_are_exported_and_cleared(
+    stats_monitor,
+):
+    stats_monitor.observe_lookup_prefetch_duration(0.2)
+    stats_monitor.observe_l1_lookup_duration(0.01)
+    stats_monitor.observe_l2_lookup_duration(0.02)
+    stats_monitor.observe_l1_allocate_duration(0.03)
+    stats_monitor.observe_l2_load_duration("fs_native", 0.15)
+    stats_monitor.observe_prefetch_request_l2_read_timing(0.04, 0.11)
+    stats_monitor.observe_l2_io_latency(
+        "fs_native",
+        "read",
+        "success",
+        0.04,
+        0.11,
+    )
+    stats_monitor.observe_l2_single_io("fs_native", "read", "success", 4096, 0.02)
+    stats_monitor.observe_l2_single_io("fs_native", "write", "success", 8192, 0.03)
+    stats_monitor.observe_layerwise_l2_read_duration(0.025)
+    stats_monitor.observe_layerwise_h2d_duration(0.005)
+
+    stats = stats_monitor.get_stats_and_clear()
+    assert stats.lookup_prefetch_duration == [0.2]
+    assert stats.l1_lookup_duration == [0.01]
+    assert stats.l2_lookup_duration == [0.02]
+    assert stats.l1_allocate_duration == [0.03]
+    assert [sample.duration for sample in stats.l2_load_duration] == [0.15]
+    assert stats.prefetch_request_l2_read_queue_wait_duration == [0.04]
+    assert stats.prefetch_request_l2_read_duration == [0.11]
+    assert [
+        (sample.queue_wait_duration, sample.service_duration)
+        for sample in stats.l2_io_latency
+    ] == [(0.04, 0.11)]
+    assert [
+        (
+            sample.operation,
+            sample.status,
+            sample.io_size,
+            sample.duration,
+        )
+        for sample in stats.l2_single_io_latency
+    ] == [
+        ("read", "success", 4096, 0.02),
+        ("write", "success", 8192, 0.03),
+    ]
+    assert stats.layerwise_l2_read_duration == [0.025]
+    assert stats.layerwise_h2d_duration == [0.005]
+
+    cleared_stats = stats_monitor.get_stats_and_clear()
+    assert cleared_stats.lookup_prefetch_duration == []
+    assert cleared_stats.l1_lookup_duration == []
+    assert cleared_stats.l2_lookup_duration == []
+    assert cleared_stats.l1_allocate_duration == []
+    assert cleared_stats.l2_load_duration == []
+    assert cleared_stats.prefetch_request_l2_read_queue_wait_duration == []
+    assert cleared_stats.prefetch_request_l2_read_duration == []
+    assert cleared_stats.l2_io_latency == []
+    assert cleared_stats.l2_single_io_latency == []
+    assert cleared_stats.layerwise_l2_read_duration == []
+    assert cleared_stats.layerwise_h2d_duration == []
+
+
 def test_remote_time_metrics(stats_monitor):
     stats_monitor.update_interval_remote_time_to_get(get_time=10.5)
     stats_monitor.update_interval_remote_time_to_put(put_time=15.2)
@@ -504,3 +566,112 @@ def test_prometheus_logger_bandwidth_counters(
     assert REGISTRY.get_sample_value("lmcache:l0_l1_load_bytes_total", labels) == 2048
     assert REGISTRY.get_sample_value("lmcache:l2_store_bytes_total", labels) == 4096
     assert REGISTRY.get_sample_value("lmcache:l2_load_bytes_total", labels) == 8192
+
+
+def test_prometheus_logger_inprocess_lookup_histograms(
+    _cleanup_prometheus_logger,
+):
+    """In-process lookup/prefetch metrics should be exposed to Prometheus."""
+    meta = _make_metadata()
+    prom = PrometheusLogger(meta)
+    monitor = LMCStatsMonitor()
+    monitor.observe_lookup_prefetch_duration(0.2)
+    monitor.observe_l1_lookup_duration(0.01)
+    monitor.observe_l2_lookup_duration(0.02)
+    monitor.observe_l1_allocate_duration(0.03)
+    monitor.observe_l2_load_duration("fs_native", 0.15)
+    monitor.observe_prefetch_request_l2_read_timing(0.0, 0.11)
+    monitor.observe_l2_io_latency(
+        "fs_native",
+        "read",
+        "success",
+        0.04,
+        0.11,
+    )
+    monitor.observe_l2_single_io("fs_native", "read", "success", 4096, 0.02)
+    monitor.observe_l2_single_io("fs_native", "write", "success", 8192, 0.03)
+
+    prom.log_prometheus(monitor.get_stats_and_clear())
+
+    labels = _sample_labels(prom)
+    expected_metrics = [
+        "lmcache:lookup_prefetch_duration_seconds_count",
+        "lmcache:l1_lookup_duration_seconds_count",
+        "lmcache:l2_lookup_duration_seconds_count",
+        "lmcache:l1_allocate_duration_seconds_count",
+        "lmcache:l2_load_duration_seconds_count",
+        "lmcache:prefetch_request_l2_read_queue_wait_duration_seconds_count",
+        "lmcache:prefetch_request_l2_read_duration_seconds_count",
+        "lmcache:l2_io_queue_wait_duration_seconds_count",
+        "lmcache:l2_io_service_duration_seconds_count",
+        "lmcache:l2_io_read_duration_seconds_count",
+        "lmcache:l2_io_write_duration_seconds_count",
+        "lmcache:l2_io_read_size_bytes_count",
+        "lmcache:l2_io_write_size_bytes_count",
+    ]
+    for metric_name in expected_metrics:
+        assert REGISTRY.get_sample_value(metric_name, labels) == 1
+
+
+def test_prometheus_logger_retrieve_queue_histogram(
+    _cleanup_prometheus_logger,
+):
+    """Retrieve queue duration should use only the H2D queue segment."""
+    meta = _make_metadata()
+    prom = PrometheusLogger(meta)
+    monitor = LMCStatsMonitor()
+    stats = monitor.on_retrieve_request(256)
+    stats.queue_time = 0.05
+    monitor.on_retrieve_finished(stats, 256)
+
+    prom.log_prometheus(monitor.get_stats_and_clear())
+
+    labels = _sample_labels(prom)
+    assert (
+        REGISTRY.get_sample_value(
+            "lmcache:retrieve_request_queue_duration_seconds_count",
+            labels,
+        )
+        == 1
+    )
+    assert REGISTRY.get_sample_value(
+        "lmcache:retrieve_request_queue_duration_seconds_sum",
+        labels,
+    ) == pytest.approx(0.05)
+
+
+def test_prometheus_logger_layerwise_histograms(
+    _cleanup_prometheus_logger,
+):
+    """Layer-wise read and H2D durations should be exposed separately."""
+    meta = _make_metadata()
+    prom = PrometheusLogger(meta)
+    monitor = LMCStatsMonitor()
+    monitor.observe_layerwise_l2_read_duration(0.12)
+    monitor.observe_layerwise_h2d_duration(0.004)
+
+    prom.log_prometheus(monitor.get_stats_and_clear())
+
+    labels = _sample_labels(prom)
+    assert (
+        REGISTRY.get_sample_value(
+            "lmcache:layerwise_l2_read_duration_seconds_count",
+            labels,
+        )
+        == 1
+    )
+    assert REGISTRY.get_sample_value(
+        "lmcache:layerwise_l2_read_duration_seconds_sum",
+        labels,
+    ) == pytest.approx(0.12)
+    assert (
+        REGISTRY.get_sample_value(
+            "lmcache:layerwise_h2d_duration_seconds_count",
+            labels,
+        )
+        == 1
+    )
+    assert REGISTRY.get_sample_value(
+        "lmcache:layerwise_h2d_duration_seconds_sum",
+        labels,
+    ) == pytest.approx(0.004)

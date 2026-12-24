@@ -18,6 +18,7 @@ from typing import (
 import asyncio
 import functools
 import threading
+import time
 
 # Third Party
 import torch
@@ -25,7 +26,7 @@ import torch
 # First Party
 from lmcache import torch_dev, torch_device_type
 from lmcache.logging import init_logger
-from lmcache.observability import PrometheusLogger
+from lmcache.observability import LMCStatsMonitor, PrometheusLogger
 from lmcache.utils import (
     CacheEngineKey,
     _lmcache_nvtx_annotate,
@@ -242,6 +243,9 @@ class StorageManager:
 
         self.storage_backends: OrderedDict[str, StorageBackendInterface] = OrderedDict()
         self.manager_lock = threading.Lock()
+        self._lookup_prefetch_lock = threading.Lock()
+        self._lookup_prefetch_started_at: Dict[str, float] = {}
+        self.stats_monitor = LMCStatsMonitor.GetOrCreate()
         self.lmcache_worker = lmcache_worker
 
         # Use the unified create path so that init and
@@ -535,7 +539,13 @@ class StorageManager:
             # Retrieve all chunks for one layer
             backend = self.storage_backends[location]
             # TODO(Jiayi): need to make async loading and layerwise compatible
-            coro = backend.batched_get_non_blocking("fake_lookup_id", keys_multi_chunk)
+            submitted_at = time.perf_counter()
+            coro = self._layerwise_batched_get_with_metrics(
+                backend,
+                keys_multi_chunk,
+                submitted_at,
+                record_read_duration=location != "LocalCPUBackend",
+            )
             task = asyncio.run_coroutine_threadsafe(coro, self.loop)
             yield task
 
@@ -572,7 +582,10 @@ class StorageManager:
         self.event_manager.update_event_status(
             EventType.LOADING, lookup_id, status=EventStatus.DONE
         )
-        res = task.result()
+        try:
+            res = task.result()
+        finally:
+            self._finish_lookup_prefetch(lookup_id)
 
         # Calculate total retrieved chunks across all tiers based on actual results
         # from batched_get_non_blocking, not the batched_async_contains results.
@@ -664,6 +677,7 @@ class StorageManager:
         search_range: Optional[list[str]] = None,
         pin: bool = False,
         keys_per_chunk: int = 1,
+        started_at: Optional[float] = None,
     ) -> None:
         """
         Perform asynchronous lookup and prefetching across all storage backends.
@@ -717,6 +731,11 @@ class StorageManager:
                 f"len(keys)={len(keys)} is not a multiple of "
                 f"keys_per_chunk={keys_per_chunk}"
             )
+        if started_at is None:
+            started_at = time.perf_counter()
+        with self._lookup_prefetch_lock:
+            self._lookup_prefetch_started_at[lookup_id] = started_at
+
         num_total_chunks = len(keys) // keys_per_chunk
         num_total_hit_chunks = 0
         # cum_chunk_lengths_total: A copy of the original cumulative chunk lengths
@@ -734,8 +753,13 @@ class StorageManager:
         for backend_name, backend in self.get_active_storage_backends(
             search_range=search_range
         ):
+            lookup_started_at = time.perf_counter()
             num_hit_keys_raw = await backend.batched_async_contains(
                 lookup_id, keys, pin
+            )
+            self._record_lookup_duration(
+                backend_name,
+                time.perf_counter() - lookup_started_at,
             )
             # Round down to a whole-chunk boundary. If a backend has only
             # some of a chunk's per-layer keys (e.g., partial eviction),
@@ -795,6 +819,7 @@ class StorageManager:
         if num_total_hit_chunks == 0:
             if self.async_lookup_server is not None:
                 self.async_lookup_server.send_response_to_scheduler(lookup_id, 0)
+            self._finish_lookup_prefetch(lookup_id)
             return
 
         # gather_with_keys() here make a pair of (key, memory_obj) for each chunk
@@ -1002,7 +1027,12 @@ class StorageManager:
             # NOTE(Jiayi): We do not pin for PDBackend
             pin_in_backend = pin if backend_name != "PDBackend" else False
 
+            lookup_started_at = time.perf_counter()
             hit_chunks = backend.batched_contains(keys, pin_in_backend)
+            self._record_lookup_duration(
+                backend_name,
+                time.perf_counter() - lookup_started_at,
+            )
             if hit_chunks == 0:
                 continue
             block_mapping[backend_name] = keys[:hit_chunks]
@@ -1429,3 +1459,34 @@ class StorageManager:
             logger.info("Storage manager thread already stopped")
 
         logger.info("Storage manager closed.")
+
+    def _record_lookup_duration(self, backend_name: str, duration: float) -> None:
+        """Record one backend lookup phase in the in-process metrics."""
+        if backend_name == "LocalCPUBackend":
+            self.stats_monitor.observe_l1_lookup_duration(duration)
+        else:
+            self.stats_monitor.observe_l2_lookup_duration(duration)
+
+    def _finish_lookup_prefetch(self, lookup_id: str) -> None:
+        """Record end-to-end lookup/prefetch latency for a completed request."""
+        with self._lookup_prefetch_lock:
+            started_at = self._lookup_prefetch_started_at.pop(lookup_id, None)
+        if started_at is not None:
+            self.stats_monitor.observe_lookup_prefetch_duration(
+                time.perf_counter() - started_at
+            )
+
+    async def _layerwise_batched_get_with_metrics(
+        self,
+        backend: StorageBackendInterface,
+        keys: List[CacheEngineKey],
+        submitted_at: float,
+        record_read_duration: bool,
+    ) -> List[MemoryObj]:
+        """Load one layer's chunks and record its storage read duration."""
+        result = await backend.batched_get_non_blocking("fake_lookup_id", keys)
+        if record_read_duration:
+            self.stats_monitor.observe_layerwise_l2_read_duration(
+                time.perf_counter() - submitted_at
+            )
+        return result

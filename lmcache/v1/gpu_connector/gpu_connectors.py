@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+from collections import deque
 from typing import List, Optional, Tuple, Union
 import abc
 
@@ -8,6 +9,7 @@ import torch
 
 # First Party
 from lmcache.logging import init_logger
+from lmcache.observability import LMCStatsMonitor
 from lmcache.utils import EngineType, _lmcache_nvtx_annotate
 from lmcache.v1.compute.blend.utils import LMCBlenderBuilder
 from lmcache.v1.gpu_connector.kv_format.contiguity import (
@@ -1097,6 +1099,13 @@ class VLLMPagedMemLayerwiseGPUConnector(GPUConnectorInterface):
 
         self.load_stream = torch.cuda.Stream()
         self.store_stream = torch.cuda.Stream()
+        self.stats_monitor = LMCStatsMonitor.GetOrCreate()
+        self._pending_layerwise_h2d_events: deque[
+            tuple[torch.cuda.Event, torch.cuda.Event]
+        ] = deque()
+        self._layerwise_h2d_event_pool: list[
+            tuple[torch.cuda.Event, torch.cuda.Event]
+        ] = []
 
         self.use_mla = "use_mla" in kwargs and kwargs["use_mla"]
 
@@ -1254,6 +1263,9 @@ class VLLMPagedMemLayerwiseGPUConnector(GPUConnectorInterface):
                 logger.debug("Finished loading layer %s", layer_id - 1)
 
             # memobj -> gpu_buffer -> kvcaches
+            self._drain_layerwise_h2d_events()
+            start_event, end_event = self._acquire_layerwise_h2d_events()
+            start_event.record(self.load_stream)
             with torch.cuda.stream(self.load_stream):
                 for start, end, memory_obj in zip(
                     starts, ends, memory_objs_layer, strict=False
@@ -1292,7 +1304,10 @@ class VLLMPagedMemLayerwiseGPUConnector(GPUConnectorInterface):
                         self.engine_kv_format,
                         token_major=True,
                     )
+            end_event.record(self.load_stream)
+            self._pending_layerwise_h2d_events.append((start_event, end_event))
         yield
+        self._drain_layerwise_h2d_events()
 
         # synchronize the last layer
         if sync:
@@ -1432,6 +1447,26 @@ class VLLMPagedMemLayerwiseGPUConnector(GPUConnectorInterface):
         else:
             # Standard format: [num_tokens, 2, hidden_dim_size]
             return torch.Size([num_tokens, 2, self.hidden_dim_size])
+
+    def _acquire_layerwise_h2d_events(
+        self,
+    ) -> tuple[torch.cuda.Event, torch.cuda.Event]:
+        if self._layerwise_h2d_event_pool:
+            return self._layerwise_h2d_event_pool.pop()
+        return (
+            torch.cuda.Event(enable_timing=True),
+            torch.cuda.Event(enable_timing=True),
+        )
+
+    def _drain_layerwise_h2d_events(self) -> None:
+        while self._pending_layerwise_h2d_events:
+            start_event, end_event = self._pending_layerwise_h2d_events[0]
+            if not end_event.query():
+                break
+            duration_ms = start_event.elapsed_time(end_event)
+            self._pending_layerwise_h2d_events.popleft()
+            self.stats_monitor.observe_layerwise_h2d_duration(duration_ms / 1000.0)
+            self._layerwise_h2d_event_pool.append((start_event, end_event))
 
 
 class SGLangGPUConnector(GPUConnectorInterface):

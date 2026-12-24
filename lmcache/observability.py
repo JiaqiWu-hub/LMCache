@@ -98,11 +98,23 @@ class LMCacheStats:
     retrieve_process_tokens_time: List[float]
     retrieve_broadcast_time: List[float]
     retrieve_to_gpu_time: List[float]
+    retrieve_queue_time: List[float]
     remote_backend_batched_get_blocking_time: List[float]
     instrumented_connector_batched_get_time: List[float]
     store_process_tokens_time: List[float]
     store_from_gpu_time: List[float]
     store_put_time: List[float]
+    lookup_prefetch_duration: List[float]
+    l1_lookup_duration: List[float]
+    l2_lookup_duration: List[float]
+    l1_allocate_duration: List[float]
+    l2_load_duration: List["L2LoadDurationSample"]
+    prefetch_request_l2_read_queue_wait_duration: List[float]
+    prefetch_request_l2_read_duration: List[float]
+    l2_io_latency: List["L2IOLatencySample"]
+    l2_single_io_latency: List["L2SingleIOSample"]
+    layerwise_l2_read_duration: List[float]
+    layerwise_h2d_duration: List[float]
 
     # P2P transfer metrics
     interval_p2p_requests: int
@@ -150,6 +162,7 @@ class RetrieveRequestStats:
     process_tokens_time: float = 0
     broadcast_time: float = 0
     to_gpu_time: float = 0
+    queue_time: float = 0
     detailed_metrics: Dict[str, Any] = field(default_factory=dict)
 
     def time_to_retrieve(self):
@@ -187,6 +200,36 @@ class RetrieveRequestStats:
             yield
         finally:
             self.to_gpu_time += time.perf_counter() - start
+
+
+@dataclass(frozen=True)
+class L2LoadDurationSample:
+    """One in-process L2 load duration sample."""
+
+    l2_name: str
+    duration: float
+
+
+@dataclass(frozen=True)
+class L2IOLatencySample:
+    """One in-process L2 worker-batch I/O latency sample."""
+
+    l2_name: str
+    operation: str
+    status: str
+    queue_wait_duration: float
+    service_duration: float
+
+
+@dataclass(frozen=True)
+class L2SingleIOSample:
+    """One in-process single-file L2 read or write sample."""
+
+    l2_name: str
+    operation: str
+    status: str
+    io_size: int
+    duration: float
 
 
 @dataclass
@@ -285,6 +328,17 @@ class LMCStatsMonitor:
         self.interval_l0_l1_load_bytes = 0
         self.interval_l2_store_bytes = 0
         self.interval_l2_load_bytes = 0
+        self.interval_lookup_prefetch_duration: List[float] = []
+        self.interval_l1_lookup_duration: List[float] = []
+        self.interval_l2_lookup_duration: List[float] = []
+        self.interval_l1_allocate_duration: List[float] = []
+        self.interval_l2_load_duration: List[L2LoadDurationSample] = []
+        self.interval_prefetch_request_l2_read_queue_wait_duration: List[float] = []
+        self.interval_prefetch_request_l2_read_duration: List[float] = []
+        self.interval_l2_io_latency: List[L2IOLatencySample] = []
+        self.interval_l2_single_io_latency: List[L2SingleIOSample] = []
+        self.interval_layerwise_l2_read_duration: List[float] = []
+        self.interval_layerwise_h2d_duration: List[float] = []
 
         # remote backends get/put cost time metrics
         self.interval_remote_time_to_get: List[float] = []
@@ -562,6 +616,105 @@ class LMCStatsMonitor:
         self.interval_l2_load_bytes += bytes_transferred
 
     @thread_safe
+    def observe_lookup_prefetch_duration(self, duration: float) -> None:
+        """Record one end-to-end lookup and prefetch duration."""
+        if duration > 0:
+            self.interval_lookup_prefetch_duration.append(duration)
+
+    @thread_safe
+    def observe_l1_lookup_duration(self, duration: float) -> None:
+        """Record one L1 lookup duration."""
+        if duration > 0:
+            self.interval_l1_lookup_duration.append(duration)
+
+    @thread_safe
+    def observe_l2_lookup_duration(self, duration: float) -> None:
+        """Record one L2 lookup duration."""
+        if duration > 0:
+            self.interval_l2_lookup_duration.append(duration)
+
+    @thread_safe
+    def observe_l1_allocate_duration(self, duration: float) -> None:
+        """Record one L1 staging-buffer allocation duration."""
+        if duration > 0:
+            self.interval_l1_allocate_duration.append(duration)
+
+    @thread_safe
+    def observe_l2_load_duration(self, l2_name: str, duration: float) -> None:
+        """Record one L2 load duration, including adapter queue and I/O."""
+        if duration > 0:
+            self.interval_l2_load_duration.append(
+                L2LoadDurationSample(l2_name=l2_name, duration=duration)
+            )
+
+    @thread_safe
+    def observe_prefetch_request_l2_read_timing(
+        self,
+        queue_wait_duration: float,
+        read_duration: float,
+    ) -> None:
+        """Record request-level L2 read queue wait and service time."""
+        if queue_wait_duration >= 0:
+            self.interval_prefetch_request_l2_read_queue_wait_duration.append(
+                queue_wait_duration
+            )
+        if read_duration > 0:
+            self.interval_prefetch_request_l2_read_duration.append(read_duration)
+
+    @thread_safe
+    def observe_l2_io_latency(
+        self,
+        l2_name: str,
+        operation: str,
+        status: str,
+        queue_wait_duration: float,
+        service_duration: float,
+    ) -> None:
+        """Record queue wait and service time for one L2 I/O batch."""
+        self.interval_l2_io_latency.append(
+            L2IOLatencySample(
+                l2_name=l2_name,
+                operation=operation,
+                status=status,
+                queue_wait_duration=max(0.0, queue_wait_duration),
+                service_duration=max(0.0, service_duration),
+            )
+        )
+
+    @thread_safe
+    def observe_l2_single_io(
+        self,
+        l2_name: str,
+        operation: str,
+        status: str,
+        io_size: int,
+        duration: float,
+    ) -> None:
+        """Record duration and size for one single-file L2 read or write."""
+        if duration >= 0:
+            self.interval_l2_single_io_latency.append(
+                L2SingleIOSample(
+                    l2_name=l2_name,
+                    operation=operation,
+                    status=status,
+                    io_size=max(0, io_size),
+                    duration=max(0.0, duration),
+                )
+            )
+
+    @thread_safe
+    def observe_layerwise_l2_read_duration(self, duration: float) -> None:
+        """Record the time to load all chunks for one layer from L2."""
+        if duration >= 0:
+            self.interval_layerwise_l2_read_duration.append(max(0.0, duration))
+
+    @thread_safe
+    def observe_layerwise_h2d_duration(self, duration: float) -> None:
+        """Record one layer's H2D transfer duration on the load stream."""
+        if duration >= 0:
+            self.interval_layerwise_h2d_duration.append(max(0.0, duration))
+
+    @thread_safe
     def update_interval_remote_time_to_get(self, get_time: float):
         self.interval_remote_time_to_get.append(get_time)
 
@@ -642,6 +795,18 @@ class LMCStatsMonitor:
         self.interval_l0_l1_load_bytes = 0
         self.interval_l2_store_bytes = 0
         self.interval_l2_load_bytes = 0
+
+        self.interval_lookup_prefetch_duration.clear()
+        self.interval_l1_lookup_duration.clear()
+        self.interval_l2_lookup_duration.clear()
+        self.interval_l1_allocate_duration.clear()
+        self.interval_l2_load_duration.clear()
+        self.interval_prefetch_request_l2_read_queue_wait_duration.clear()
+        self.interval_prefetch_request_l2_read_duration.clear()
+        self.interval_l2_io_latency.clear()
+        self.interval_l2_single_io_latency.clear()
+        self.interval_layerwise_l2_read_duration.clear()
+        self.interval_layerwise_h2d_duration.clear()
 
         self.interval_remote_time_to_get.clear()
         self.interval_remote_time_to_put.clear()
@@ -761,6 +926,9 @@ class LMCStatsMonitor:
         retrieve_to_gpu_time = filter_out_zeros(
             stats.to_gpu_time for stats in self.retrieve_requests.values()
         )
+        retrieve_queue_time = filter_out_zeros(
+            stats.queue_time for stats in self.retrieve_requests.values()
+        )
         remote_backend_batched_get_blocking_time = filter_out_zeros(
             stats.detailed_metrics.get("remote_backend_batched_get_blocking_time", 0.0)
             for stats in self.retrieve_requests.values()
@@ -838,11 +1006,29 @@ class LMCStatsMonitor:
             retrieve_process_tokens_time=retrieve_process_tokens_time,
             retrieve_broadcast_time=retrieve_broadcast_time,
             retrieve_to_gpu_time=retrieve_to_gpu_time,
+            retrieve_queue_time=retrieve_queue_time,
             remote_backend_batched_get_blocking_time=remote_backend_batched_get_blocking_time,  # noqa: E501
             instrumented_connector_batched_get_time=instrumented_connector_batched_get_time,  # noqa: E501
             store_process_tokens_time=store_process_tokens_time,
             store_from_gpu_time=store_from_gpu_time,
             store_put_time=store_put_time,
+            lookup_prefetch_duration=self.interval_lookup_prefetch_duration.copy(),
+            l1_lookup_duration=self.interval_l1_lookup_duration.copy(),
+            l2_lookup_duration=self.interval_l2_lookup_duration.copy(),
+            l1_allocate_duration=self.interval_l1_allocate_duration.copy(),
+            l2_load_duration=self.interval_l2_load_duration.copy(),
+            prefetch_request_l2_read_queue_wait_duration=(
+                self.interval_prefetch_request_l2_read_queue_wait_duration.copy()
+            ),
+            prefetch_request_l2_read_duration=(
+                self.interval_prefetch_request_l2_read_duration.copy()
+            ),
+            l2_io_latency=self.interval_l2_io_latency.copy(),
+            l2_single_io_latency=self.interval_l2_single_io_latency.copy(),
+            layerwise_l2_read_duration=(
+                self.interval_layerwise_l2_read_duration.copy()
+            ),
+            layerwise_h2d_duration=self.interval_layerwise_h2d_duration.copy(),
             interval_vllm_hit_tokens=self.interval_vllm_hit_tokens,
             interval_p2p_requests=self.interval_p2p_requests,
             interval_num_slow_retrieval_by_time=self.interval_num_slow_retrieval_by_time,
@@ -1228,6 +1414,19 @@ class PrometheusLogger:
         )
 
         profiling_buckets = [0.00001 * 2**i for i in range(20)]  # 0.01 ms to 5000 ms
+        pipeline_latency_buckets = profiling_buckets + [10.0, 30.0]
+        l2_io_size_buckets = [
+            1024,
+            4096,
+            16384,
+            65536,
+            262144,
+            1048576,
+            4194304,
+            16777216,
+            67108864,
+            268435456,
+        ]
         self.histogram_retrieve_process_tokens_time = self._create_histogram(
             name="lmcache:retrieve_process_tokens_time",
             documentation="Time to process tokens in retrieve (seconds)",
@@ -1245,6 +1444,120 @@ class PrometheusLogger:
             documentation="Time to move data to GPU in retrieve (seconds)",
             labelnames=labelnames,
             buckets=profiling_buckets,
+        )
+        self.histogram_retrieve_request_queue_duration = self._create_histogram(
+            name="lmcache:retrieve_request_queue_duration_seconds",
+            documentation=(
+                "Request-level time from in-process H2D submission after data "
+                "is ready until the GPU transfer starts (seconds)"
+            ),
+            labelnames=labelnames,
+            buckets=pipeline_latency_buckets,
+        )
+        self.histogram_lookup_prefetch_duration = self._create_histogram(
+            name="lmcache:lookup_prefetch_duration_seconds",
+            documentation=(
+                "End-to-end lookup and prefetch latency for one request (seconds)"
+            ),
+            labelnames=labelnames,
+            buckets=pipeline_latency_buckets,
+        )
+        self.histogram_l1_lookup_duration = self._create_histogram(
+            name="lmcache:l1_lookup_duration_seconds",
+            documentation="Latency of one L1 lookup (seconds)",
+            labelnames=labelnames,
+            buckets=pipeline_latency_buckets,
+        )
+        self.histogram_l2_lookup_duration = self._create_histogram(
+            name="lmcache:l2_lookup_duration_seconds",
+            documentation="Latency of one L2 lookup (seconds)",
+            labelnames=labelnames,
+            buckets=pipeline_latency_buckets,
+        )
+        self.histogram_l1_allocate_duration = self._create_histogram(
+            name="lmcache:l1_allocate_duration_seconds",
+            documentation=(
+                "Latency to allocate L1 staging buffers for an L2 prefetch (seconds)"
+            ),
+            labelnames=labelnames,
+            buckets=pipeline_latency_buckets,
+        )
+        self.histogram_l2_load_duration = self._create_histogram(
+            name="lmcache:l2_load_duration_seconds",
+            documentation=(
+                "L2-to-L1 load latency including queue wait and I/O (seconds)"
+            ),
+            labelnames=labelnames,
+            buckets=pipeline_latency_buckets,
+        )
+        self.histogram_prefetch_request_l2_read_queue_wait_duration = (
+            self._create_histogram(
+                name=("lmcache:prefetch_request_l2_read_queue_wait_duration_seconds"),
+                documentation=(
+                    "Request-level L2 read queue wait for prefetch (seconds)"
+                ),
+                labelnames=labelnames,
+                buckets=pipeline_latency_buckets,
+            )
+        )
+        self.histogram_prefetch_request_l2_read_duration = self._create_histogram(
+            name="lmcache:prefetch_request_l2_read_duration_seconds",
+            documentation="Request-level L2 read duration for prefetch (seconds)",
+            labelnames=labelnames,
+            buckets=pipeline_latency_buckets,
+        )
+        self.histogram_l2_io_queue_wait_duration = self._create_histogram(
+            name="lmcache:l2_io_queue_wait_duration_seconds",
+            documentation="L2 read batch queue wait before I/O starts (seconds)",
+            labelnames=labelnames,
+            buckets=pipeline_latency_buckets,
+        )
+        self.histogram_l2_io_service_duration = self._create_histogram(
+            name="lmcache:l2_io_service_duration_seconds",
+            documentation="L2 read batch service duration (seconds)",
+            labelnames=labelnames,
+            buckets=pipeline_latency_buckets,
+        )
+        self.histogram_l2_io_read_duration = self._create_histogram(
+            name="lmcache:l2_io_read_duration_seconds",
+            documentation="Duration of one single-file L2 read (seconds)",
+            labelnames=labelnames,
+            buckets=pipeline_latency_buckets,
+        )
+        self.histogram_l2_io_write_duration = self._create_histogram(
+            name="lmcache:l2_io_write_duration_seconds",
+            documentation="Duration of one single-file L2 write (seconds)",
+            labelnames=labelnames,
+            buckets=pipeline_latency_buckets,
+        )
+        self.histogram_l2_io_read_size_bytes = self._create_histogram(
+            name="lmcache:l2_io_read_size_bytes",
+            documentation="Size of one single-file L2 read (bytes)",
+            labelnames=labelnames,
+            buckets=l2_io_size_buckets,
+        )
+        self.histogram_l2_io_write_size_bytes = self._create_histogram(
+            name="lmcache:l2_io_write_size_bytes",
+            documentation="Size of one single-file L2 write (bytes)",
+            labelnames=labelnames,
+            buckets=l2_io_size_buckets,
+        )
+        self.histogram_layerwise_l2_read_duration = self._create_histogram(
+            name="lmcache:layerwise_l2_read_duration_seconds",
+            documentation=(
+                "Time to load all chunks for one layer from in-process L2 "
+                "storage into L1 staging memory (seconds)"
+            ),
+            labelnames=labelnames,
+            buckets=pipeline_latency_buckets,
+        )
+        self.histogram_layerwise_h2d_duration = self._create_histogram(
+            name="lmcache:layerwise_h2d_duration_seconds",
+            documentation=(
+                "Duration of one layer-wise H2D transfer on the load stream (seconds)"
+            ),
+            labelnames=labelnames,
+            buckets=pipeline_latency_buckets,
         )
         self.histogram_remote_backend_batched_get_blocking_time = (
             self._create_histogram(
@@ -1850,6 +2163,92 @@ class PrometheusLogger:
         )
         self._log_histogram(
             self.histogram_retrieve_to_gpu_time, stats.retrieve_to_gpu_time
+        )
+        self._log_histogram(
+            self.histogram_retrieve_request_queue_duration,
+            stats.retrieve_queue_time,
+        )
+        self._log_histogram(
+            self.histogram_lookup_prefetch_duration,
+            stats.lookup_prefetch_duration,
+        )
+        self._log_histogram(
+            self.histogram_l1_lookup_duration,
+            stats.l1_lookup_duration,
+        )
+        self._log_histogram(
+            self.histogram_l2_lookup_duration,
+            stats.l2_lookup_duration,
+        )
+        self._log_histogram(
+            self.histogram_l1_allocate_duration,
+            stats.l1_allocate_duration,
+        )
+        self._log_histogram(
+            self.histogram_l2_load_duration,
+            [
+                sample.duration
+                for sample in stats.l2_load_duration
+                if sample.l2_name == "fs_native"
+            ],
+        )
+        self._log_histogram(
+            self.histogram_prefetch_request_l2_read_queue_wait_duration,
+            stats.prefetch_request_l2_read_queue_wait_duration,
+        )
+        self._log_histogram(
+            self.histogram_prefetch_request_l2_read_duration,
+            stats.prefetch_request_l2_read_duration,
+        )
+        self._log_histogram(
+            self.histogram_l2_io_queue_wait_duration,
+            [
+                sample.queue_wait_duration
+                for sample in stats.l2_io_latency
+                if sample.operation == "read" and sample.status == "success"
+            ],
+        )
+        self._log_histogram(
+            self.histogram_l2_io_service_duration,
+            [
+                sample.service_duration
+                for sample in stats.l2_io_latency
+                if sample.operation == "read" and sample.status == "success"
+            ],
+        )
+        single_io_reads = [
+            sample
+            for sample in stats.l2_single_io_latency
+            if sample.operation == "read" and sample.status == "success"
+        ]
+        single_io_writes = [
+            sample
+            for sample in stats.l2_single_io_latency
+            if sample.operation == "write" and sample.status == "success"
+        ]
+        self._log_histogram(
+            self.histogram_l2_io_read_duration,
+            [sample.duration for sample in single_io_reads],
+        )
+        self._log_histogram(
+            self.histogram_l2_io_write_duration,
+            [sample.duration for sample in single_io_writes],
+        )
+        self._log_histogram(
+            self.histogram_l2_io_read_size_bytes,
+            [sample.io_size for sample in single_io_reads],
+        )
+        self._log_histogram(
+            self.histogram_l2_io_write_size_bytes,
+            [sample.io_size for sample in single_io_writes],
+        )
+        self._log_histogram(
+            self.histogram_layerwise_l2_read_duration,
+            stats.layerwise_l2_read_duration,
+        )
+        self._log_histogram(
+            self.histogram_layerwise_h2d_duration,
+            stats.layerwise_h2d_duration,
         )
         self._log_histogram(
             self.histogram_remote_backend_batched_get_blocking_time,
